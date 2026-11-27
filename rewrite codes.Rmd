@@ -1,0 +1,1447 @@
+---
+title: "Thesis Project"
+author: "ChongyanTronya_Li_4582195"
+date: "2026-07-28"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(readxl)
+library(ggplot2)
+library(mgcv)
+library(lme4)
+library(gamCopula)
+library(rvinecopulib)
+library(tibble)
+library(tidyr)
+library(kldest)
+set.seed(777)
+```
+
+# Data Preparation
+```{r}
+raw_excel <- read_excel('C:/Users/Tronya/Desktop/copula/copula/Albumine.xlsx', sheet = 1)
+analysis_data <- raw_excel |>
+  select(
+  ID = `study ID`,
+  GA = `GA (weeks)`,
+  BW = `BW (grams)`,
+  PNA = `PNA (days)`,
+  SCr = `creatinine (mg/dL)`,
+  ALB = `albumin (g/L)`,
+  TPP = `totaal plasma protein (g/L)`,
+  TBILI = `total bilirubin (mg/dL)`,
+  DBILI = `direct bilirubin (mg/dL)`,
+  CRP = `CRP (mg/L)`,
+  SEP = sepsis,
+  IBU = IBU,
+  VEN = VEN,
+  RS = RS
+) |>
+  mutate(
+  ID = factor(ID),
+  GA = as.numeric(GA),
+  BW = as.numeric(BW),
+  PNA = as.numeric(PNA),
+  SCr = as.numeric(SCr),
+  ALB = as.numeric(ALB),
+  TPP = as.numeric(TPP),
+  TBILI = as.numeric(TBILI),
+  DBILI = as.numeric(DBILI),
+  CRP = as.numeric(CRP),
+  SEP = as.numeric(as.character(SEP)),
+  IBU = as.numeric(as.character(IBU)),
+  VEN = as.numeric(as.character(VEN)),
+  RS = as.numeric(as.character(RS)),
+  SEP_sus = as.numeric(SEP == 1),
+  SEP_con = as.numeric(SEP == 2))
+
+# 3-biomarker dataset
+data_3bio <- select(analysis_data, ID, GA, BW, PNA, SCr, ALB, TPP, SEP, SEP_sus,
+    SEP_con, IBU, VEN, RS)
+
+summary(data_3bio)
+
+data_3bio <- drop_na(data_3bio)
+ 
+
+# 6-biomarker dataset
+data_6bio <- analysis_data
+
+summary(data_6bio)
+
+data_6bio <- drop_na(data_6bio)
+
+nrow(data_6bio)
+```
+# 3-biomarker analysis
+
+##GAMM
+```{r}
+data_3bio <- mutate(data_3bio, 
+                    log_SCr = log(SCr),
+                    log_ALB = log(ALB),
+                    log_TPP = log(TPP)
+                    )
+# SCr GAMM
+scr_gamm <- bam(
+  log_SCr ~
+    s(PNA, k = 25, bs = "cr") +
+    GA +
+    BW +
+    SEP_sus +
+    SEP_con +
+    IBU +
+    VEN +
+    RS +
+    s(ID, bs = "re") +
+    s(ID, SEP_sus, bs = "re") +
+    s(ID, SEP_con, bs = "re") +
+    s(ID, IBU, bs = "re") +
+    s(ID, VEN, bs = "re") +
+    s(ID, RS, bs = "re"),
+  data = data_3bio,
+  family = gaussian(),
+  method = "fREML",
+  discrete = TRUE
+)
+
+summary(scr_gamm)
+
+# Albumin GAMM
+alb_gamm <- bam(
+  log_ALB ~
+    s(PNA, k = 25, bs = "cr") +
+    GA +
+    BW +
+    SEP_sus +
+    SEP_con +
+    IBU +
+    VEN +
+    RS +
+    s(ID, bs = "re") +
+    s(ID, SEP_sus, bs = "re") +
+    s(ID, SEP_con, bs = "re") +
+    s(ID, IBU, bs = "re") +
+    s(ID, VEN, bs = "re") +
+    s(ID, RS, bs = "re"),
+  data = data_3bio,
+  family = gaussian(),
+  method = "fREML",
+  discrete = TRUE
+)
+
+summary(alb_gamm)
+
+# TPP GAMM
+tpp_gamm <- bam(
+  log_TPP ~
+    s(PNA, k = 25, bs = "cr") +
+    GA +
+    BW +
+    SEP_sus +
+    SEP_con +
+    IBU +
+    VEN +
+    RS +
+    s(ID, bs = "re") +
+    s(ID, SEP_sus, bs = "re") +
+    s(ID, SEP_con, bs = "re") +
+    s(ID, IBU, bs = "re") +
+    s(ID, VEN, bs = "re") +
+    s(ID, RS, bs = "re"),
+  data = analysis_data_3bio,
+  family = gaussian(),
+  method = "fREML",
+  discrete = TRUE
+)
+
+summary(tpp_gamm)
+
+# Residual Extraction
+data_3bio$scr_mu <- predict(scr_gamm, newdata = data_3bio,type = "response")
+data_3bio$scr_res = data_3bio$log_SCr - data_3bio$scr_mu
+
+data_3bio$alb_mu <- predict(alb_gamm, newdata = data_3bio, type = "response")
+data_3bio$alb_res = data_3bio$log_ALB - data_3bio$alb_mu
+
+data_3bio$tpp_mu <- predict(tpp_gamm, newdata = data_3bio, type = "response")
+data_3bio$tpp_res = data_3bio$log_TPP - data_3bio$tpp_mu
+```
+
+##Inner gamCopula
+```{r}
+#t distribution transform
+t_negative_loglikelihood <- function(res_values) {
+  function(location,log_scale,log_df_minus_2){
+    scale <- exp(log_scale)
+    df <- 2 + exp(log_df_minus_2)
+    sd_res <-(res_residual - location) / scale
+    log_density <- dt(sd_res, df = df,log = TRUE) - log(scale)
+    negative_loglikelihood <- -sum(log_density)
+    return(negative_loglikelihood)
+  }
+}
+
+#SCr residual
+scr_residual <- na.omit(data_3bio$scr_res)
+scr_t_nll <- t_negative_loglikelihood(scr_residual)
+scr_initial_location <- median(scr_residual)
+scr_initial_scale <- sd(scr_residual)
+scr_initial_df <- 5
+
+scr_t_fit <- mle(minuslogl = scr_t_nll,
+  start = list(
+    location = scr_initial_location,
+    log_scale = log(scr_initial_scale),
+    log_df_minus_2 = log(scr_initial_df - 2)
+  )
+  ,method = "BFGS")
+
+scr_location <- coef(scr_t_fit)["location"]
+scr_log_scale <- coef(scr_t_fit)["log_scale"]
+scr_log_df_minus_2 <- coef(scr_t_fit)["log_df_minus_2"]
+
+scr_scale <- exp(scr_log_scale)
+scr_df <- 2 + exp(scr_log_df_minus_2)
+
+data_3bio$u_scr <- pt(
+  (data_3bio$scr_res - scr_location) / scr_scale,
+  df = scr_df
+)
+data_3bio$u_scr[data_3bio$u_scr < 0.00000001] <-0.00000001
+data_3bio$u_scr[data_3bio$u_scr > 0.99999999] <-0.99999999
+
+
+#ALB residual 
+alb_residual <- na.omit(data_3bio$alb_res)
+alb_t_nll <- t_negative_loglikelihood(alb_residual)
+alb_initial_location <- median(alb_residual)
+alb_initial_scale <- sd(alb_residual)
+alb_initial_df <- 5
+
+alb_t_fit <- mle(minuslogl = alb_t_nll,
+  start = list(
+    location = alb_initial_location,
+    log_scale = log(alb_initial_scale),
+    log_df_minus_2 = log(alb_initial_df - 2)
+  )
+  ,method = "BFGS")
+
+alb_location <- coef(alb_t_fit)["location"]
+alb_log_scale <- coef(alb_t_fit)["log_scale"]
+alb_log_df_minus_2 <- coef(alb_t_fit)["log_df_minus_2"]
+
+alb_scale <- exp(alb_log_scale)
+alb_df <- 2 + exp(alb_log_df_minus_2)
+
+data_3bio$u_alb <- pt(
+  (data_3bio$alb_res - alb_location) / alb_scale,
+  df = alb_df
+)
+data_3bio$u_alb[data_3bio$u_alb < 0.00000001] <- 0.00000001
+data_3bio$u_alb[data_3bio$u_alb > 0.99999999] <- 0.99999999
+
+
+#TPP residual
+tpp_residual <- na.omit(data_3bio$tpp_res)
+tpp_t_nll <- t_negative_loglikelihood(tpp_residual)
+tpp_initial_location <- median(tpp_residual)
+tpp_initial_scale <- sd(tpp_residual)
+tpp_initial_df <- 5
+
+tpp_t_fit <- mle(minuslogl = tpp_t_nll,
+  start = list(
+    location = tpp_initial_location,
+    log_scale = log(tpp_initial_scale),
+    log_df_minus_2 = log(tpp_initial_df - 2)
+  )
+  ,method = "BFGS")
+
+tpp_location <- coef(tpp_t_fit)["location"]
+tpp_log_scale <- coef(tpp_t_fit)["log_scale"]
+tpp_log_df_minus_2 <- coef(tpp_t_fit)["log_df_minus_2"]
+
+tpp_scale <- exp(tpp_log_scale)
+tpp_df <- 2 + exp(tpp_log_df_minus_2)
+
+data_3bio$u_tpp <- pt(
+  (data_3bio$tpp_res - tpp_location) / tpp_scale,
+  df = tpp_df
+)
+data_3bio$u_tpp[data_3bio$u_tpp < 0.00000001] <- 0.00000001
+data_3bio$u_tpp[data_3bio$u_tpp > 0.99999999] <- 0.99999999
+```
+
+```{r}
+#SCr
+scr_lag_data <- data_3bio |>
+  arrange(ID, PNA) |>
+  group_by(ID) |>
+  mutate(
+    u_current = u_scr,
+    u_previous = lag(u_scr),
+    PNA_previous = lag(PNA),
+    delta_PNA = PNA - PNA_previous
+  ) |>
+  ungroup()|>
+  drop_na(u_current, u_previous, PNA_previous)
+
+scr_gamcopula_data <- scr_lag_data |>
+  transmute(
+    u1 = u_previous,
+    u2 = u_current,
+    PNA = PNA,
+    delta_PNA = delta_PNA
+  )
+
+scr_inner_M1 <- gamCopula::gamBiCopFit(
+  data = scr_gamcopula_data,
+  formula = ~ 1,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+scr_inner_M2 <- gamCopula::gamBiCopFit(
+  data = scr_gamcopula_data,
+  formula = ~ PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+scr_inner_M3 <- gamCopula::gamBiCopFit(
+  data = scr_gamcopula_data,
+  formula = ~ PNA + delta_PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+scr_inner_M4 <- gamCopula::gamBiCopFit(
+  data = scr_gamcopula_data,
+  formula = ~
+    s(PNA, k = 10, bs = "cr") +
+    delta_PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+print(scr_inner_M1)
+print(scr_inner_M2)
+print(scr_inner_M3)
+print(scr_inner_M4)
+
+scr_inner_models <- list(
+  M1 = scr_inner_M1,
+  M2 = scr_inner_M2,
+  M3 = scr_inner_M3,
+  M4 = scr_inner_M4
+)
+
+# ALB
+alb_lag_data <- data_3bio |>
+  arrange(ID, PNA) |>
+  group_by(ID) |>
+  mutate(
+    u_current = u_alb,
+    u_previous = lag(u_alb),
+    PNA_previous = lag(PNA),
+    delta_PNA = PNA - PNA_previous
+  ) |>
+  ungroup() |>
+  drop_na(u_current, u_previous, PNA_previous)
+
+alb_gamcopula_data <- alb_lag_data |>
+  transmute(
+    u1 = u_previous,
+    u2 = u_current,
+    PNA = PNA,
+    delta_PNA = delta_PNA
+  )
+
+alb_inner_M1 <- gamCopula::gamBiCopFit(
+  data = alb_gamcopula_data,
+  formula = ~ 1,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+alb_inner_M2 <- gamCopula::gamBiCopFit(
+  data = alb_gamcopula_data,
+  formula = ~ PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+alb_inner_M3 <- gamCopula::gamBiCopFit(
+  data = alb_gamcopula_data,
+  formula = ~ PNA + delta_PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+alb_inner_M4 <- gamCopula::gamBiCopFit(
+  data = alb_gamcopula_data,
+  formula = ~
+    s(PNA, k = 10, bs = "cr") +
+    delta_PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+print(alb_inner_M1)
+print(alb_inner_M2)
+print(alb_inner_M3)
+print(alb_inner_M4)
+
+alb_inner_models <- list(
+  M1 = alb_inner_M1,
+  M2 = alb_inner_M2,
+  M3 = alb_inner_M3,
+  M4 = alb_inner_M4
+)
+
+# TPP
+tpp_lag_data <- data_3bio |>
+  arrange(ID, PNA) |>
+  group_by(ID) |>
+  mutate(
+    u_current = u_tpp,
+    u_previous = lag(u_tpp),
+    PNA_previous = lag(PNA),
+    delta_PNA = PNA - PNA_previous
+  ) |>
+  ungroup() |>
+  drop_na(u_current, u_previous, PNA_previous)
+
+tpp_gamcopula_data <- tpp_lag_data |>
+  transmute(
+    u1 = u_previous,
+    u2 = u_current,
+    PNA = PNA,
+    delta_PNA = delta_PNA
+  )
+
+tpp_inner_M1 <- gamCopula::gamBiCopFit(
+  data = tpp_gamcopula_data,
+  formula = ~ 1,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+tpp_inner_M2 <- gamCopula::gamBiCopFit(
+  data = tpp_gamcopula_data,
+  formula = ~ PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+tpp_inner_M3 <- gamCopula::gamBiCopFit(
+  data = tpp_gamcopula_data,
+  formula = ~ PNA + delta_PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+tpp_inner_M4 <- gamCopula::gamBiCopFit(
+  data = tpp_gamcopula_data,
+  formula = ~
+    s(PNA, k = 10, bs = "cr") +
+    delta_PNA,
+  family = 2,
+  tau = TRUE,
+  method = "FS"
+)
+
+print(tpp_inner_M1)
+print(tpp_inner_M2)
+print(tpp_inner_M3)
+print(tpp_inner_M4)
+
+tpp_inner_models <- list(
+  M1 = tpp_inner_M1,
+  M2 = tpp_inner_M2,
+  M3 = tpp_inner_M3,
+  M4 = tpp_inner_M4
+)
+```
+
+##R score
+```{r}
+scr_best_model <- scr_inner_M4
+scr_inner_df <- as.numeric(scr_best_model$res@par2)[1]
+
+patient_ids <- unique(data_3bio$ID)
+scr_R_scores <- data.frame()
+
+for (current_id in patient_ids) {
+
+  current_patient <- data_3bio |>
+    filter(ID == current_id) |>
+    arrange(PNA) |>
+    distinct(PNA, .keep_all = TRUE)
+
+  u <- pmin(pmax(current_patient$u_scr, 1e-6), 1 - 1e-6)
+  n <- length(u)
+  v <- u
+
+  if (n > 1) {
+
+    edge_data <- data.frame(
+      PNA = current_patient$PNA[-1],
+      delta_PNA = diff(current_patient$PNA)
+    )
+
+    eta <- gamCopula::gamBiCopPredict(
+      scr_best_model$res,
+      newdata = edge_data,
+      target = "calib",
+      type = "link"
+    )
+
+    if (is.list(eta)) {
+      eta <- eta$calib
+    }
+
+    tau <- tanh(as.numeric(eta) / 2)
+    rho <- sin(pi * tau / 2)
+    rho <- pmin(pmax(rho, -0.999), 0.999)
+
+    t_current <- qt(u[-1], df = scr_inner_df)
+    t_previous <- qt(u[-n], df = scr_inner_df)
+
+    conditional_scale <- sqrt(
+      (scr_inner_df + t_previous^2) *
+      (1 - rho^2) / (scr_inner_df + 1)
+    )
+
+    v[-1] <- pt(
+      (t_current - rho * t_previous) / conditional_scale,
+      df = scr_inner_df + 1
+    )
+  }
+
+  v <- pmin(pmax(v, 1e-6), 1 - 1e-6)
+  inner_Z <- sum(qnorm(v)) / sqrt(n)
+
+  scr_R_scores <- rbind(
+    scr_R_scores,
+    data.frame(
+      ID = current_id,
+      inner_Z_scr = inner_Z,
+      R_scr = pnorm(inner_Z)
+    )
+  )
+}
+
+#ALB
+alb_best_model <- alb_inner_M4
+alb_inner_df <- as.numeric(alb_best_model$res@par2)[1]
+
+patient_ids <- unique(data_3bio$ID)
+alb_R_scores <- data.frame()
+
+for (current_id in patient_ids) {
+
+  current_patient <- data_3bio |>
+    filter(ID == current_id) |>
+    arrange(PNA) |>
+    distinct(PNA, .keep_all = TRUE)
+
+  u <- pmin(pmax(current_patient$u_alb, 1e-6), 1 - 1e-6)
+  n <- length(u)
+  v <- u
+
+  if (n > 1) {
+
+    edge_data <- data.frame(
+      PNA = current_patient$PNA[-1],
+      delta_PNA = diff(current_patient$PNA)
+    )
+
+    eta <- gamCopula::gamBiCopPredict(
+      alb_best_model$res,
+      newdata = edge_data,
+      target = "calib",
+      type = "link"
+    )
+
+    if (is.list(eta)) {
+      eta <- eta$calib
+    }
+
+    tau <- tanh(as.numeric(eta) / 2)
+    rho <- sin(pi * tau / 2)
+    rho <- pmin(pmax(rho, -0.999), 0.999)
+
+    t_current <- qt(u[-1], df = alb_inner_df)
+    t_previous <- qt(u[-n], df = alb_inner_df)
+
+    conditional_scale <- sqrt(
+      (alb_inner_df + t_previous^2) *
+      (1 - rho^2) / (alb_inner_df + 1)
+    )
+
+    v[-1] <- pt(
+      (t_current - rho * t_previous) / conditional_scale,
+      df = alb_inner_df + 1
+    )
+  }
+
+  v <- pmin(pmax(v, 1e-6), 1 - 1e-6)
+  inner_Z <- sum(qnorm(v)) / sqrt(n)
+
+  alb_R_scores <- rbind(
+    alb_R_scores,
+    data.frame(
+      ID = current_id,
+      inner_Z_alb = inner_Z,
+      R_alb = pnorm(inner_Z)
+    )
+  )
+}
+
+#TPP
+tpp_best_model <- tpp_inner_M4
+tpp_inner_df <- as.numeric(tpp_best_model$res@par2)[1]
+
+patient_ids <- unique(data_3bio$ID)
+tpp_R_scores <- data.frame()
+
+for (current_id in patient_ids) {
+
+  current_patient <- data_3bio |>
+    filter(ID == current_id) |>
+    arrange(PNA) |>
+    distinct(PNA, .keep_all = TRUE)
+
+  u <- pmin(pmax(current_patient$u_tpp, 1e-6), 1 - 1e-6)
+  n <- length(u)
+  v <- u
+
+  if (n > 1) {
+
+    edge_data <- data.frame(
+      PNA = current_patient$PNA[-1],
+      delta_PNA = diff(current_patient$PNA)
+    )
+
+    eta <- gamCopula::gamBiCopPredict(
+      tpp_best_model$res,
+      newdata = edge_data,
+      target = "calib",
+      type = "link"
+    )
+
+    if (is.list(eta)) {
+      eta <- eta$calib
+    }
+
+    tau <- tanh(as.numeric(eta) / 2)
+    rho <- sin(pi * tau / 2)
+    rho <- pmin(pmax(rho, -0.999), 0.999)
+
+    t_current <- qt(u[-1], df = tpp_inner_df)
+    t_previous <- qt(u[-n], df = tpp_inner_df)
+
+    conditional_scale <- sqrt(
+      (tpp_inner_df + t_previous^2) *
+      (1 - rho^2) / (tpp_inner_df + 1)
+    )
+
+    v[-1] <- pt(
+      (t_current - rho * t_previous) / conditional_scale,
+      df = tpp_inner_df + 1
+    )
+  }
+
+  v <- pmin(pmax(v, 1e-6), 1 - 1e-6)
+  inner_Z <- sum(qnorm(v)) / sqrt(n)
+
+  tpp_R_scores <- rbind(
+    tpp_R_scores,
+    data.frame(
+      ID = current_id,
+      inner_Z_tpp = inner_Z,
+      R_tpp = pnorm(inner_Z)
+    )
+  )
+}
+
+R_scores_3bio <- scr_R_scores |>
+  select(ID, R_scr) |>
+  left_join(
+    select(alb_R_scores, ID, R_alb),
+    by = "ID"
+  ) |>
+  left_join(
+    select(tpp_R_scores, ID, R_tpp),
+    by = "ID"
+  )
+head(R_scores_3bio)
+
+```
+
+##Outer Vine Copula
+```{r}
+patient_data_3bio <- data_3bio |>
+  mutate(
+    ID = as.character(ID)
+  ) |>
+  group_by(ID) |>
+  summarise(
+    GA = first(GA),
+    BW = first(BW),
+
+    last_PNA = max(PNA),
+
+    prop_SEP_sus = mean(SEP_sus),
+    prop_SEP_con = mean(SEP_con),
+
+    prop_IBU = mean(IBU),
+    prop_VEN = mean(VEN),
+    prop_RS = mean(RS),
+
+    .groups = "drop"
+  )
+
+outervine_data <- patient_data_3bio |>
+  left_join(
+    R_scores_3bio,
+    by = "ID"
+  )
+
+# Random coefficients
+scr_coef <- coef(scr_gamm)
+
+scr_random_effects <- data.frame(
+  ID = as.character(levels(scr_gamm$model$ID)),
+
+  sapply(2:7, function(i) {
+    sm <- scr_gamm$smooth[[i]]
+    as.numeric(scr_coef[sm$first.para:sm$last.para])
+  })
+)
+
+names(scr_random_effects) <- c(
+  "ID",
+  "re_intercept_scr",
+  "re_SEP_sus_scr",
+  "re_SEP_con_scr",
+  "re_IBU_scr",
+  "re_VEN_scr",
+  "re_RS_scr"
+)
+
+
+alb_coef <- coef(alb_gamm)
+
+alb_random_effects <- data.frame(
+  ID = as.character(levels(alb_gamm$model$ID)),
+
+  sapply(2:7, function(i) {
+    sm <- alb_gamm$smooth[[i]]
+    as.numeric(alb_coef[sm$first.para:sm$last.para])
+  })
+)
+
+names(alb_random_effects) <- c(
+  "ID",
+  "re_intercept_alb",
+  "re_SEP_sus_alb",
+  "re_SEP_con_alb",
+  "re_IBU_alb",
+  "re_VEN_alb",
+  "re_RS_alb"
+)
+
+tpp_coef <- coef(tpp_gamm)
+
+tpp_random_effects <- data.frame(
+  ID = as.character(levels(tpp_gamm$model$ID)),
+
+  sapply(2:7, function(i) {
+    sm <- tpp_gamm$smooth[[i]]
+    as.numeric(tpp_coef[sm$first.para:sm$last.para])
+  })
+)
+
+names(tpp_random_effects) <- c(
+  "ID",
+  "re_intercept_tpp",
+  "re_SEP_sus_tpp",
+  "re_SEP_con_tpp",
+  "re_IBU_tpp",
+  "re_VEN_tpp",
+  "re_RS_tpp"
+)
+
+
+outervine_data <- outervine_data |>
+  left_join(scr_random_effects, by = "ID") |>
+  left_join(alb_random_effects, by = "ID") |>
+  left_join(tpp_random_effects, by = "ID")
+```
+
+
+```{r}
+outervine_fit_data <- select(outervine_data,-ID)
+outervine_fit3 <- vinecop(
+  data = outervine_fit_data,
+  family_set = "parametric",
+  par_method = "mle",
+  selcrit = "aic",
+  tree_crit = "tau",
+  cores = max(1, detectCores() - 1)
+)
+summary(outervine_fit3)
+outervine_variable_names <- names(outervine_uniform_data)
+```
+
+## Simulation
+```{r}
+n_sim_patient <- 5000
+
+outervine_sim3 <- as.data.frame(
+  rvinecopulib::rvinecop(n_sim_patient, outervine_fit3)
+)
+
+colnames(outervine_sim3) <- colnames(outervine_uniform_data)
+
+empirical_inverse <- function(observed_values, uniform_values) {
+  quantile(
+    observed_values,
+    probs = uniform_values,
+    type = 8,
+    names = FALSE
+  )
+}
+
+sim_patient_data <- data.frame(ID = seq_len(n_sim_patient))
+
+for (variable_name in names(outervine_sim3)) {
+  sim_patient_data[[variable_name]] <- empirical_inverse(
+    outervine_fit_data[[variable_name]],
+    outervine_sim3[[variable_name]]
+  )
+}
+
+#R pool
+PNA_grid <- min(data_3bio$PNA):max(data_3bio$PNA)
+pool_size <- 50000
+
+edge_data <- data.frame(
+  PNA = PNA_grid[-1],
+  delta_PNA = diff(PNA_grid)
+)
+
+calculate_edge_rho <- function(inner_model, edge_data) {
+
+  eta <- gamCopula::gamBiCopPredict(
+    inner_model$res,
+    newdata = edge_data,
+    target = "calib",
+    type = "link"
+  )
+
+  if (is.list(eta) && !is.null(eta$calib)) {
+    eta <- eta$calib
+  }
+
+  tau <- tanh(as.numeric(eta) / 2)
+  rho <- sin(pi * tau / 2)
+
+  pmin(pmax(rho, -0.999), 0.999)
+}
+
+scr_edge_rho <- calculate_edge_rho(scr_best_model, edge_data)
+alb_edge_rho <- calculate_edge_rho(alb_best_model, edge_data)
+tpp_edge_rho <- calculate_edge_rho(tpp_best_model, edge_data)
+
+build_inner_dvine <- function(edge_rho, copula_df) {
+
+  n <- length(edge_rho) + 1
+  pair_copulas <- vector("list", n - 1)
+
+  pair_copulas[[1]] <- lapply(edge_rho, function(rho) {
+    rvinecopulib::bicop_dist(
+      family = "t",
+      parameters = c(rho, copula_df)
+    )
+  })
+
+  if (n > 2) {
+    for (tree in 2:(n - 1)) {
+      pair_copulas[[tree]] <- replicate(
+        n - tree,
+        rvinecopulib::bicop_dist(family = "indep"),
+        simplify = FALSE
+      )
+    }
+  }
+
+  rvinecopulib::vinecop_dist(
+    pair_copulas = pair_copulas,
+    structure = rvinecopulib::dvine_structure(seq_len(n))
+  )
+}
+
+scr_inner_dvine <- build_inner_dvine(scr_edge_rho, scr_inner_df)
+alb_inner_dvine <- build_inner_dvine(alb_edge_rho, alb_inner_df)
+tpp_inner_dvine <- build_inner_dvine(tpp_edge_rho, tpp_inner_df)
+
+calculate_pool_scores <- function(U_pool, edge_rho, copula_df) {
+
+  n <- ncol(U_pool)
+  V_pool <- U_pool
+  T_pool <- qt(U_pool, df = copula_df)
+
+  if (n > 1) {
+    for (j in 2:n) {
+
+      current_t <- T_pool[, j]
+      previous_t <- T_pool[, j - 1]
+      rho <- edge_rho[j - 1]
+
+      conditional_scale <- sqrt(
+        (copula_df + previous_t^2) *
+        (1 - rho^2) / (copula_df + 1)
+      )
+
+      V_pool[, j] <- pt(
+        (current_t - rho * previous_t) / conditional_scale,
+        df = copula_df + 1
+      )
+    }
+  }
+
+  V_pool <- pmin(pmax(V_pool, 1e-6), 1 - 1e-6)
+  Z_score <- rowSums(qnorm(V_pool)) / sqrt(n)
+
+  list(
+    U = U_pool,
+    Z = Z_score,
+    R = pnorm(Z_score)
+  )
+}
+
+scr_pool <- calculate_pool_scores(
+  rvinecopulib::rvinecop(pool_size, scr_inner_dvine),
+  scr_edge_rho,
+  scr_inner_df
+)
+
+alb_pool <- calculate_pool_scores(
+  rvinecopulib::rvinecop(pool_size, alb_inner_dvine),
+  alb_edge_rho,
+  alb_inner_df
+)
+
+tpp_pool <- calculate_pool_scores(
+  rvinecopulib::rvinecop(pool_size, tpp_inner_dvine),
+  tpp_edge_rho,
+  tpp_inner_df
+)
+
+
+# Covariates sampling
+```{r covariate-simulation}
+make_PNA_weight <- function(variable_name) {
+
+  weight_data <- data_3bio |>
+    group_by(PNA) |>
+    summarise(
+      weight = mean(.data[[variable_name]]),
+      .groups = "drop"
+    )
+
+  weight <- weight_data$weight[match(PNA_grid, weight_data$PNA)]
+  weight[is.na(weight)] <- 0
+  weight <- weight + 1e-6
+
+  weight / sum(weight)
+}
+
+SEP_sus_weight <- make_PNA_weight("SEP_sus")
+SEP_con_weight <- make_PNA_weight("SEP_con")
+IBU_weight <- make_PNA_weight("IBU")
+VEN_weight <- make_PNA_weight("VEN")
+RS_weight <- make_PNA_weight("RS")
+
+
+make_binary_probability <- function(patient_proportion, PNA_weight) {
+
+  if (patient_proportion == 0) {
+    return(rep(0, length(PNA_weight)))
+  }
+
+  if (patient_proportion == 1) {
+    return(rep(1, length(PNA_weight)))
+  }
+
+  offset <- log(PNA_weight)
+  offset <- offset - mean(offset)
+
+  intercept <- uniroot(
+    function(intercept) {
+      mean(plogis(intercept + offset)) - patient_proportion
+    },
+    interval = c(-40, 40)
+  )$root
+
+  plogis(intercept + offset)
+}
+
+
+make_SEP_probability <- function(prop_sus, prop_con,
+                                 weight_sus, weight_con) {
+
+  if (prop_sus + prop_con >= 1) {
+    total_prop <- prop_sus + prop_con
+    prop_sus <- prop_sus / total_prop * 0.999999
+    prop_con <- prop_con / total_prop * 0.999999
+  }
+
+  offset_sus <- log(pmax(weight_sus, 1e-6))
+  offset_con <- log(pmax(weight_con, 1e-6))
+
+  offset_sus <- offset_sus - mean(offset_sus)
+  offset_con <- offset_con - mean(offset_con)
+
+  calculate_probability <- function(intercept) {
+
+    eta_sus <- intercept[1] + offset_sus
+    eta_con <- intercept[2] + offset_con
+
+    row_max <- pmax(0, eta_sus, eta_con)
+
+    probability <- cbind(
+      No = exp(-row_max),
+      Suspected = exp(eta_sus - row_max),
+      Confirmed = exp(eta_con - row_max)
+    )
+
+    probability / rowSums(probability)
+  }
+
+  objective_function <- function(intercept) {
+
+    probability <- calculate_probability(intercept)
+
+    sum(
+      (colMeans(probability)[-1] - c(prop_sus, prop_con))^2
+    )
+  }
+
+  prop_no <- max(1 - prop_sus - prop_con, 1e-6)
+
+  initial_intercept <- log(
+    pmax(c(prop_sus, prop_con), 1e-6) / prop_no
+  )
+
+  fitted_intercept <- optim(
+    par = initial_intercept,
+    fn = objective_function,
+    method = "L-BFGS-B",
+    lower = c(-40, -40),
+    upper = c(40, 40)
+  )$par
+
+  calculate_probability(fitted_intercept)
+}
+
+
+set.seed(20261127)
+
+n_PNA <- length(PNA_grid)
+
+sim_covariate_data <- bind_rows(
+  lapply(seq_len(n_sim_patient), function(i) {
+
+    patient <- sim_patient_data[i, ]
+
+    IBU_probability <- make_binary_probability(
+      patient$prop_IBU, IBU_weight
+    )
+
+    VEN_probability <- make_binary_probability(
+      patient$prop_VEN, VEN_weight
+    )
+
+    RS_probability <- make_binary_probability(
+      patient$prop_RS, RS_weight
+    )
+
+    SEP_probability <- make_SEP_probability(
+      patient$prop_SEP_sus,
+      patient$prop_SEP_con,
+      SEP_sus_weight,
+      SEP_con_weight
+    )
+
+    IBU_sim <- rbinom(n_PNA, 1, IBU_probability)
+    VEN_sim <- rbinom(n_PNA, 1, VEN_probability)
+    RS_sim <- rbinom(n_PNA, 1, RS_probability)
+
+    SEP_sim <- vapply(seq_len(n_PNA), function(j) {
+      sample(c(0, 1, 2), 1, prob = SEP_probability[j, ])
+    }, numeric(1))
+
+    data.frame(
+      ID = patient$ID,
+      PNA = PNA_grid,
+      SEP = SEP_sim,
+      SEP_sus = as.numeric(SEP_sim == 1),
+      SEP_con = as.numeric(SEP_sim == 2),
+      IBU = IBU_sim,
+      VEN = VEN_sim,
+      RS = RS_sim
+    )
+  })
+)
+```
+
+```{r}
+match_nearest_R <- function(target_R, pool_R) {
+
+  pool_order <- order(pool_R)
+  sorted_R <- pool_R[pool_order]
+
+  position <- findInterval(target_R, sorted_R)
+
+  lower <- pmax(position, 1)
+  upper <- pmin(position + 1, length(sorted_R))
+
+  selected <- ifelse(
+    abs(target_R - sorted_R[lower]) <=
+      abs(target_R - sorted_R[upper]),
+    lower, upper
+  )
+
+  pool_order[selected]
+}
+
+scr_pool_row <- match_nearest_R(sim_patient_data$R_scr, scr_pool$R)
+alb_pool_row <- match_nearest_R(sim_patient_data$R_alb, alb_pool$R)
+tpp_pool_row <- match_nearest_R(sim_patient_data$R_tpp, tpp_pool$R)
+
+sim_patient_data <- sim_patient_data |>
+  mutate(
+    scr_pool_row = scr_pool_row,
+    alb_pool_row = alb_pool_row,
+    tpp_pool_row = tpp_pool_row,
+
+    matched_R_scr = scr_pool$R[scr_pool_row],
+    matched_R_alb = alb_pool$R[alb_pool_row],
+    matched_R_tpp = tpp_pool$R[tpp_pool_row],
+
+    R_distance_scr = abs(R_scr - matched_R_scr),
+    R_distance_alb = abs(R_alb - matched_R_alb),
+    R_distance_tpp = abs(R_tpp - matched_R_tpp)
+  )
+
+matched_scr_U <- scr_pool$U[scr_pool_row, , drop = FALSE]
+matched_alb_U <- alb_pool$U[alb_pool_row, , drop = FALSE]
+matched_tpp_U <- tpp_pool$U[tpp_pool_row, , drop = FALSE]
+
+
+sim_biomarker_data <- sim_covariate_data |>
+  left_join(sim_patient_data, by = "ID") |>
+  mutate(
+    u_scr = as.vector(t(matched_scr_U)),
+    u_alb = as.vector(t(matched_alb_U)),
+    u_tpp = as.vector(t(matched_tpp_U))
+  )
+
+prediction_data <- sim_biomarker_data
+
+prediction_data$ID <- factor(
+  levels(data_3bio$ID)[1],
+  levels = levels(data_3bio$ID)
+)
+
+predict_fixed_part <- function(gamm_model, newdata) {
+
+  smooth_labels <- sapply(gamm_model$smooth, function(x) x$label)
+  random_labels <- smooth_labels[grepl("ID", smooth_labels)]
+
+  predict(
+    gamm_model,
+    newdata = newdata,
+    type = "response",
+    exclude = random_labels
+  )
+}
+
+sim_biomarker_data <- sim_biomarker_data |>
+  mutate(
+    fixed_scr = predict_fixed_part(scr_gamm, prediction_data),
+    fixed_alb = predict_fixed_part(alb_gamm, prediction_data),
+    fixed_tpp = predict_fixed_part(tpp_gamm, prediction_data)
+  )
+
+sim_biomarker_data <- sim_biomarker_data |>
+  mutate(
+    random_scr = re_intercept_scr +
+      re_SEP_sus_scr * SEP_sus +
+      re_SEP_con_scr * SEP_con +
+      re_IBU_scr * IBU +
+      re_VEN_scr * VEN +
+      re_RS_scr * RS,
+
+    random_alb = re_intercept_alb +
+      re_SEP_sus_alb * SEP_sus +
+      re_SEP_con_alb * SEP_con +
+      re_IBU_alb * IBU +
+      re_VEN_alb * VEN +
+      re_RS_alb * RS,
+
+    random_tpp = re_intercept_tpp +
+      re_SEP_sus_tpp * SEP_sus +
+      re_SEP_con_tpp * SEP_con +
+      re_IBU_tpp * IBU +
+      re_VEN_tpp * VEN +
+      re_RS_tpp * RS
+  )
+
+inverse_PIT <- function(u, location, scale, df) {
+  location + scale * qt(
+    pmin(pmax(u, 1e-6), 1 - 1e-6),
+    df = df
+  )
+}
+
+sim_biomarker_data <- sim_biomarker_data |>
+  mutate(
+    residual_scr = inverse_PIT(u_scr, scr_location, scr_scale, scr_df),
+    residual_alb = inverse_PIT(u_alb, alb_location, alb_scale, alb_df),
+    residual_tpp = inverse_PIT(u_tpp, tpp_location, tpp_scale, tpp_df)
+  )
+
+sim_biomarker_data <- sim_biomarker_data |>
+  mutate(
+    log_SCr = fixed_scr + random_scr + residual_scr,
+    log_ALB = fixed_alb + random_alb + residual_alb,
+    log_TPP = fixed_tpp + random_tpp + residual_tpp,
+
+    SCr = exp(log_SCr),
+    ALB = exp(log_ALB),
+    TPP = exp(log_TPP)
+  )
+
+#Right Censoring
+
+sim_full_term <- sim_biomarker_data
+
+sim_last_PNA_censored <- sim_full_term |>
+  filter(PNA <= last_PNA)
+```
+
+##Evaluation
+```{r}
+observed_plot_data <- data_3bio |>
+  transmute(
+    ID = as.character(ID), PNA, source = "Observed",
+    SCr = log_SCr, Albumin = log_ALB, TPP = log_TPP
+  )
+
+simulated_plot_data <- sim_last_PNA_censored |>
+  transmute(
+    ID = as.character(ID), PNA, source = "Simulated",
+    SCr = log_SCr, Albumin = log_ALB, TPP = log_TPP
+  )
+
+plot_long_data <- bind_rows(observed_plot_data, simulated_plot_data) |>
+  pivot_longer(
+    c(SCr, Albumin, TPP),
+    names_to = "marker",
+    values_to = "value"
+  )
+
+# Raw trajectories
+raw_summary <- plot_long_data |>
+  group_by(source, marker, PNA) |>
+  summarise(
+    q10 = quantile(value, 0.10),
+    median = median(value),
+    q90 = quantile(value, 0.90),
+    .groups = "drop"
+  )
+
+plot_colors <- c(Observed = "#F8766D", Simulated = "#00BFC4")
+
+raw_plot <- ggplot(raw_summary, aes(PNA, median, color = source, fill = source)) +
+  geom_ribbon(aes(ymin = q10, ymax = q90), alpha = 0.14, color = NA) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~marker, scales = "free_y", nrow = 1) +
+  scale_color_manual(values = plot_colors) +
+  scale_fill_manual(values = plot_colors) +
+  theme_bw() +
+  labs(
+    title = "Observed versus simulated trajectories",
+    x = "PNA", y = "Log-scale biomarker value",
+    color = "Source", fill = "Source"
+  )
+
+print(raw_plot)
+
+# Smoothed patient-level trajectories
+smooth_one_patient <- function(current_data) {
+
+  current_data <- current_data |>
+    arrange(PNA) |>
+    distinct(PNA, .keep_all = TRUE)
+
+  n <- nrow(current_data)
+
+  if (n == 1) return(current_data)
+
+  grid <- seq(min(current_data$PNA), max(current_data$PNA))
+
+  if (n >= 4) {
+    fit <- smooth.spline(current_data$PNA, current_data$value, spar = 0.6)
+    value <- predict(fit, grid)$y
+  } else {
+    value <- approx(current_data$PNA, current_data$value, grid, rule = 2)$y
+  }
+
+  data.frame(
+    ID = current_data$ID[1],
+    source = current_data$source[1],
+    marker = current_data$marker[1],
+    PNA = grid,
+    value = value
+  )
+}
+
+smooth_curves <- plot_long_data |>
+  group_by(source, marker, ID) |>
+  group_split() |>
+  lapply(smooth_one_patient) |>
+  bind_rows()
+
+smooth_summary <- smooth_curves |>
+  group_by(source, marker, PNA) |>
+  summarise(
+    q10 = quantile(value, 0.10),
+    q25 = quantile(value, 0.25),
+    median = median(value),
+    q75 = quantile(value, 0.75),
+    q90 = quantile(value, 0.90),
+    .groups = "drop"
+  )
+
+smooth_quantiles <- smooth_summary |>
+  pivot_longer(
+    c(q10, q25, q75, q90),
+    names_to = "quantile",
+    values_to = "value"
+  )
+
+smooth_plot <- ggplot(smooth_curves, aes(PNA, value, group = ID, color = source)) +
+  geom_line(alpha = 0.035, linewidth = 0.25) +
+  geom_line(
+    data = smooth_summary,
+    aes(PNA, median, group = source),
+    color = "black", linewidth = 0.9
+  ) +
+  geom_line(
+    data = smooth_quantiles,
+    aes(PNA, value, group = interaction(source, quantile), linetype = quantile),
+    color = "black"
+  ) +
+  scale_linetype_manual(
+    values = c(q10 = "dashed", q25 = "dotted",
+               q75 = "dotted", q90 = "dashed"),
+    guide = "none"
+  ) +
+  facet_grid(marker ~ source, scales = "free_y") +
+  scale_color_manual(values = c(Observed = "grey65", Simulated = "#00BFC4")) +
+  theme_bw() +
+  labs(
+    title = "Smoothed patient-level trajectories",
+    x = "PNA", y = "Log-scale biomarker value",
+    color = "Source"
+  )
+
+print(smooth_plot)
+```
+
+```{r}
+#KL divergence
+observed_KL <- data_3bio |>
+  select(PNA, log_SCr, log_ALB, log_TPP)
+
+simulated_KL <- sim_last_PNA_censored |>
+  select(PNA, log_SCr, log_ALB, log_TPP)
+
+estimate_daily_KL <- function(current_PNA) {
+
+  X <- observed_KL |>
+    filter(PNA == current_PNA) |>
+    select(-PNA) |>
+    distinct() |>
+    as.matrix()
+
+  Y <- simulated_KL |>
+    filter(PNA == current_PNA) |>
+    select(-PNA) |>
+    distinct() |>
+    as.matrix()
+
+  n_observed <- nrow(X)
+  n_simulated <- nrow(Y)
+
+  center <- colMeans(X)
+  scale_value <- apply(X, 2, sd)
+
+  X <- scale(X, center = center, scale = scale_value)
+  Y <- scale(Y, center = center, scale = scale_value)
+
+  max_k <- min(100L, n_observed - 1L, n_simulated - 1L)
+
+  KL <- kldest::kld_est_brnn(
+    X, Y,
+    max.k = max_k,
+    warn.max.k = FALSE
+  )
+
+  data.frame(
+    PNA = current_PNA,
+    n_observed = n_observed,
+    n_simulated = n_simulated,
+    KL = max(KL, 0)
+  )
+}
+
+daily_KL_results <- bind_rows(
+  lapply(PNA_grid, estimate_daily_KL)
+)
+
+daily_KL_plot <- ggplot(daily_KL_results, aes(PNA, KL)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_line(color = "#0072B2", linewidth = 0.9) +
+  geom_point(color = "#0072B2", size = 1.7) +
+  theme_bw() +
+  labs(
+    title = "PNA-specific three-dimensional KL divergence",
+    subtitle = "SCr + Albumin + TPP; D_KL(observed || simulated)",
+    x = "PNA",
+    y = "KL divergence"
+  )
+
+print(daily_KL_results)
+print(daily_KL_plot)
+
+```
